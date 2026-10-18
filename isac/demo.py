@@ -2,9 +2,10 @@
 
 lte : passive 4G - one eNB (Band 7, 10 MHz), four single-channel SDR sites
       regenerating the CRS. No operator cooperation needed.
-nr  : network-integrated 5G - one gNB (n78, 20 MHz, 30 kHz SCS) whose
+nr  : network-integrated 5G - one gNB (n78, 40 MHz, 30 kHz SCS) whose
       transmitted baseband is tapped at the DU, three sensing receivers at
-      neighbouring sites on GNSS/PTP time.
+      neighbouring sites on GNSS/PTP time. Two rotor drones and one bird:
+      rotor micro-Doppler tells them apart.
 """
 from __future__ import annotations
 
@@ -54,7 +55,8 @@ def _report(fusion, t, fixes, tracks, scn, json_out, verbose):
             best = min(scn.targets, key=lambda g: np.linalg.norm(g.pos(t) - tr.x[:3]))
             err = np.linalg.norm(best.pos(t)[:2] - tr.x[:2])
             print(f"   track {tr.track_id}: pos {tr.x[:3].round(0)}  vel {tr.x[3:].round(1)}"
-                  f"  -> {best.name} horiz. error {err:5.1f} m")
+                  f"  -> {best.name} horiz. error {err:5.1f} m   class {tr.category:7s} "
+                  f"p(drone) {tr.p_drone:.2f}")
     return rec
 
 
@@ -103,15 +105,21 @@ def run_lte(n_cpi=6, cpi_s=0.1, seed=0, plot=None, json_path=None, verbose=True)
     return fusion
 
 
-def run_nr(n_cpi=8, cpi_s=0.04, seed=0, plot=None, json_path=None, verbose=True):
-    rng = np.random.default_rng(seed)
-    num = nr_carrier(51, 1, 3.5e9)
+def nr_scenario():
     scn = default_scenario(receivers=SITES[:3], eirp=62.0)
     for r in scn.receivers:
         r.cfo_hz = 0.0                                       # GNSS-disciplined, shared clock
         r.dpi_rejection_db = 15.0
-    for tg in scn.targets:
-        tg.rcs_m2 = 0.02
+    for k, tg in enumerate(scn.targets):
+        tg.rcs_m2, tg.kind, tg.seed = 0.03, "drone", k + 1    # multirotors with spinning blades
+    scn.targets.append(sim.Target([250, -500, 60], [-6, 7, 0], 0.03, "bird1", kind="bird", seed=9))
+    return scn
+
+
+def run_nr(n_cpi=8, cpi_s=0.04, seed=0, plot=None, json_path=None, verbose=True, md_plot=None):
+    rng = np.random.default_rng(seed)
+    num = nr_carrier(106, 1, 3.5e9)                          # n78, 40 MHz, 30 kHz SCS
+    scn = nr_scenario()
     tx = scn.transmitters[0]
     ssb = N.SsbConfig(n_id=301, k0=100)
     nodes, pairs = {}, []
@@ -150,6 +158,8 @@ def run_nr(n_cpi=8, cpi_s=0.04, seed=0, plot=None, json_path=None, verbose=True)
         print(f"processing time {time.time() - t_start:.1f} s for {n_cpi} CPIs x {len(nodes)} receivers")
     if plot:
         save_plot(first_maps, plot, "Integrated 5G NR (full grid) - bistatic range-Doppler maps, CPI 1")
+    if md_plot:
+        save_md_plot(first_maps, scn, tx, md_plot)
     return fusion
 
 
@@ -161,6 +171,8 @@ def _print_truth(scn, tx, r, t, dets):
         m = min(dets, key=lambda d: abs(d.excess_range_m - rho) + 5 * abs(d.range_rate_mps - rr), default=None)
         got = (f"det {m.excess_range_m:7.1f} m {m.range_rate_mps:+6.2f} m/s SNR {m.snr_db:4.1f} dB"
                if m is not None else "no detection")
+        if m is not None and m.md:
+            got += f"  micro-Doppler: {m.md['label']} (z {m.md['sideband_z']:+.1f})"
         print(f"     {tg.name}: truth {rho:7.1f} m {rr:+6.2f} m/s | {got}")
 
 
@@ -182,6 +194,40 @@ def save_plot(maps: dict, path: str, title: str):
         ax.set_xlabel("bistatic excess range (m)")
         ax.set_ylabel("bistatic range rate (m/s)")
     fig.suptitle(title, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+def save_md_plot(maps: dict, scn, tx, path: str):
+    """Micro-Doppler spectrograms: each target, from the pair that sees it best."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from .microdoppler import spectrogram
+    rx_by_pair = {f"{tx.tx_id}-{r.rx_id}": r for r in scn.receivers}
+    panels = []
+    for tg in scn.targets:
+        best = None
+        for pid, cr in maps.items():
+            rho = float(bistatic_excess(tg.pos(cr.t), tx.pos, rx_by_pair[pid].pos))
+            for d in cr.detections:
+                if abs(d.excess_range_m - rho) < 15 and (best is None or d.snr_db > best[1].snr_db):
+                    best = (cr, d, pid)
+        if best:
+            panels.append((tg, *best))
+    fig, axes = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 4.2), squeeze=False)
+    for ax, (tg, cr, d, pid) in zip(axes[0], panels):
+        tc, f, S = spectrogram(cr.rd, d.excess_range_m)
+        img = 10 * np.log10(S / np.median(S))
+        ax.imshow(img, origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=max(30, img.max() - 5),
+                  extent=[tc[0] * 1e3, tc[-1] * 1e3, f[0], f[-1]])
+        lab = d.md["label"] if d.md else "n/a"
+        ax.set_title(f"{tg.name} ({tg.kind}) via {pid}\nmicro-Doppler: {lab}", fontsize=9)
+        ax.set_xlabel("time in CPI (ms)")
+        ax.set_ylabel("Doppler (Hz)")
+    fig.suptitle("5G NR rotor micro-Doppler: blade flashes vs bird wing-beat", fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=120)
     plt.close(fig)

@@ -20,16 +20,35 @@ class Track:
     misses: int = 0
     confirmed: bool = False
     history: list = field(default_factory=list)
+    llr: float = 0.0          # accumulated drone evidence (micro-Doppler), >0 drone, <0 bird
+
+    @property
+    def p_drone(self) -> float:
+        return 1.0 / (1.0 + np.exp(-self.llr))
+
+    @property
+    def category(self) -> str:
+        if self.llr >= 3.0:
+            return "drone"
+        if self.llr <= -3.0:
+            return "bird"
+        return "unknown"
 
     def to_dict(self, origin=None):
         d = {"track_id": self.track_id, "t": round(self.t, 3), "confirmed": self.confirmed,
              "pos_enu": self.x[:3].round(1).tolist(), "vel_enu": self.x[3:].round(2).tolist(),
              "speed_mps": round(float(np.linalg.norm(self.x[3:])), 2),
-             "pos_sigma_m": np.sqrt(np.diag(self.P)[:3]).round(1).tolist()}
+             "pos_sigma_m": np.sqrt(np.diag(self.P)[:3]).round(1).tolist(),
+             "class": self.category, "p_drone": round(self.p_drone, 3)}
         if origin is not None:
             from .geometry import enu_to_geodetic
             d["lat"], d["lon"], d["alt_m"] = enu_to_geodetic(self.x[:3], *origin)
         return d
+
+
+def fix_evidence(fx: Fix) -> float:
+    """Drone log-likelihood carried by a fix's detections (one per Tx/Rx pair)."""
+    return float(np.clip(sum(getattr(d, "llr_drone", 0.0) for d in fx.detections), -6.0, 8.0))
 
 
 class Tracker:
@@ -89,6 +108,7 @@ class Tracker:
                 tr.x = x + K @ (z - x)
                 tr.P = (np.eye(6) - K) @ P
                 tr.t, tr.hits, tr.misses = t, tr.hits + 1, 0
+                tr.llr = float(np.clip(tr.llr + fix_evidence(fx), -15.0, 15.0))
                 tr.confirmed |= tr.hits >= self.confirm_hits
                 tr.history.append((t, tr.x[:3].copy()))
                 assigned_t.add(i)
@@ -107,7 +127,7 @@ class Tracker:
             if j in assigned_f:
                 continue
             z = np.concatenate([fx.pos, fx.vel])
-            tr = Track(self._next, z, self._R(fx), t, history=[(t, fx.pos.copy())])
+            tr = Track(self._next, z, self._R(fx), t, history=[(t, fx.pos.copy())], llr=fix_evidence(fx))
             self._next += 1
             self.tracks.append(tr)
         return self.tracks

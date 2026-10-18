@@ -47,12 +47,20 @@ IQ ─► sync (LTE: PSS, CFO, PCI) ─► OFDM demod ─► H = Y/X on known RE
 | Code path | `LtePassiveNode` | `TxTapNode`, `process_grids` | `process_grids` with SRS grid |
 | Processing gain (10 MHz, 100 ms) | ~46 dB (CRS = 4.8 % of REs) | ~59 dB (all loaded REs) | depends on SRS config |
 | Long-delay clutter (ECA) | no | yes | yes |
-| Best use | fast pilot, proof of concept, covert sites | production national coverage | dense urban, extra geometry |
+| Drone vs bird (rotor micro-Doppler) | no (≈4 000 samples/s, rotor lines alias) | **yes** (5G: ≈28 000 symbols/s) | only with dense SRS |
+| Best use | fast pilot, proof of concept, covert sites, areas without 5G | **production coverage (recommended)** | dense urban, extra geometry |
 
 5G NR has no always-on reference signal like LTE CRS. Passive NR can only use
 the SSB (one burst per 20 ms, 7–20 MHz wide), which gives ±25 Hz of unambiguous
 Doppler, too little for drones. `NrSsbReference` exists for range-only work, but
 **5G sensing in practice needs mode B or C**, i.e. operator integration.
+
+**This project treats 5G mode B as the primary deployment.** It has the best
+processing gain and range resolution (3 m at 100 MHz), cancels far clutter
+(ECA), and is the only mode fast enough in slow time to see rotor
+micro-Doppler, which is how drones are told apart from birds. 5G coverage is still
+mostly urban (in Jordan, n78 launched in 2023), which fits where counter-drone
+protection is needed; passive LTE remains the fallback outside 5G areas.
 
 ---
 
@@ -103,7 +111,7 @@ Per receiver site:
 | SDR | USRP B210 / B205mini, bladeRF 2.0, LimeSDR | 2 phase-coherent channels on B210 (ref + surv) |
 | clock | GPSDO (GNSS-disciplined 10 MHz + PPS) | <50 ppb so CPIs stay coherent; common time for fusion |
 | antenna | 10–14 dBi panel, back toward the eNB | gain toward the area, >20 dB direct-path rejection |
-| compute | 8-core mini-PC, 32 GB, or a Jetson Orin | the Python reference is offline; a GPU port runs in real time |
+| compute | 8-core mini-PC, 32 GB, or a Jetson Orin | 8 CPU cores keep up with LTE 10 MHz at a 100 ms CPI; wider carriers need the CuPy GPU backend (`examples/benchmark.py`) |
 | backhaul | LTE modem / fibre to the fusion server | detections only, about 10 kB/s per pair |
 
 Workflow:
@@ -162,6 +170,18 @@ Where each software block lives:
 | PDSCH + DMRS (full grid) | everything the DU sent | best gain; needs the 4a tap |
 | beam sweeping | massive-MIMO beams toward protected sectors | the xApp steers SSB/CSI-RS beams over the protected zone |
 
+**Micro-Doppler requirements (drone vs bird).** Rotor sidebands reach about
+±2–3 kHz at 3.5 GHz, so the sensing slow-time sampling must stay dense:
+- use the full transmitted grid (4a), or CSI-RS/PRS in **every slot** of a
+  sensing window of at least 40 ms;
+- TDD uplink slots (e.g. DDDSU) leave periodic gaps. `microdoppler.py` removes
+  the body line before measuring rotor energy, so gap sidelobes of the body do
+  not count as rotor energy, but long gaps cost SNR. Prefer DL-heavy patterns
+  or a dedicated sensing receiver that also sees UL-slot transmissions;
+- keep the sensing receivers within ~1 km of the protected point: blade
+  returns are 15–25 dB below the drone body, so classification needs more
+  SNR than detection.
+
 **4d. Interfaces.** Detections and tracks go out as JSON (built in) over UDP/TCP.
 For defence C2, wrap them in **SAPIENT** (BSI Flex 335, the common C-UAS sensor
 interface) or **ASTERIX**. Keep the fusion server on the customer side of a
@@ -196,10 +216,14 @@ What the simulator shows (realistic link budget, `python -m isac demo ...`):
 | scenario | per-pair accuracy | track accuracy |
 |---|---|---|
 | passive LTE 10 MHz, CRS, CPI 100 ms, 4 Rx | ≈ 1–5 m range, ≈ 0.1–0.3 m/s rate | ≈ 2 m horizontal |
-| integrated NR 20 MHz, CPI 40 ms, 3 Rx | ≈ 0.3–1 m range, ≈ 0.05 m/s rate | ≈ 1 m horizontal |
+| integrated NR 40 MHz, CPI 40 ms, 3 Rx | ≈ 0.1–1 m range, ≈ 0.05 m/s rate | ≈ 1–2 m horizontal |
+| integrated NR 40 MHz, micro-Doppler, 2 drones + 1 bird | drone 8/8, bird 7/8 (1 unknown) per close-range CPI | all 3 tracks classified after 2–3 CPIs |
 
-These are simulation figures (free space, ideal clocks, no birds or wind-blown
-clutter). Expect several times worse in the field, which is what Step 3 is for.
+These are simulation figures (free space, ideal clocks, modelled rotors and
+wings, no wind-blown clutter). Expect several times worse in the field, which is
+what Step 3 is for. Add a classification KPI to the pilot: **drone/bird accuracy
+on cooperative drones and on natural bird traffic**, with "unknown" counted
+separately.
 
 ---
 
@@ -207,13 +231,13 @@ clutter). Expect several times worse in the field, which is what Step 3 is for.
 
 | limitation | effect | mitigation |
 |---|---|---|
-| Hovering drone (≈ 0 Doppler) | cancelled together with static clutter | longer CPI, slower clutter filter, rotor micro-Doppler (future), EO cue |
+| Hovering drone (≈ 0 Doppler) | body cancelled together with static clutter | rotor sidebands survive the clutter filter (5G micro-Doppler); detection on rotor energy alone is future work; EO cue |
 | Clutter beyond the cyclic prefix | ISI raises the noise floor (+25 dB seen in sim) | ECA in modes B and C (`clutter.eca`); site antennas to avoid big reflectors |
-| Birds | false alarms at drone-like speeds | micro-Doppler / track-behaviour classifier (planned) |
+| Birds | false alarms at drone-like speeds | **5G rotor micro-Doppler classifier** (`microdoppler.py`, simulation-validated); add track-behaviour features and acoustic/EO fusion for long range, where micro-Doppler SNR is too low |
 | Low CRS density (mode A) | ~13 dB less gain than mode B | 20 MHz carriers, both CRS ports (`ports=(0, 1)`), 100–200 ms CPI |
 | SDR clock drift | direct-path delay drift → residual clutter | GPSDO; per-CPI direct-path tracking |
 | Altitude | poor vertical accuracy | elevation array, altitude prior, EO/IR |
-| Compute | Python reference is offline | GPU port (CuPy drop-in for numpy, or NVIDIA Aerial / cuPHY on the DU) |
+| Compute | CPU (numpy, 8 cores, 100 ms CPI): LTE 10 MHz 1.8x real time, LTE 20 MHz 0.9x, NR 20 / 100 MHz with ECA 0.15x / 0.04x | CuPy backend (`backend="auto"`, `pip install -e ".[gpu]"`), measure with `examples/benchmark.py --check`; NVIDIA Aerial / cuPHY on the DU |
 
 ---
 
@@ -227,7 +251,9 @@ clutter). Expect several times worse in the field, which is what Step 3 is for.
 | `reference.py` | which REs are known (CRS / SSB / full grid) | sensing node |
 | `clutter.py` | ECA time-domain cancellation | sensing node (modes B, C) |
 | `processing.py`, `cfar.py` | range-Doppler, CFAR, detections | sensing node / DU dApp |
+| `microdoppler.py` | rotor micro-Doppler, drone/bird evidence | sensing node / DU dApp |
 | `localize.py`, `tracker.py` | multistatic fix, Kalman tracking | MEC fusion server |
 | `pipeline.py` | node and fusion orchestration | both |
+| `backend.py`, `stream.py` | numpy / CuPy switch, ring-buffer streaming of overlapping CPIs | sensing node |
 | `sources.py`, `cli.py` | SDR recording, file replay, JSON/UDP output | both |
 | `sim.py`, `demo.py` | physics simulator, end-to-end demos | lab |

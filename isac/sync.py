@@ -8,9 +8,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.signal import fftconvolve
 
 from . import lte
+from .backend import array_module, fft_module, frames, is_gpu, next_pow2, to_numpy
 from .numerology import Numerology
 from .ofdm import demodulate
 
@@ -32,39 +32,66 @@ def pss_template(num: Numerology, n_id2: int) -> np.ndarray:
     return (np.fft.ifft(buf) * np.sqrt(num.nfft)).astype(np.complex64)
 
 
-def find_pss(x: np.ndarray, num: Numerology):
+def xcorr_power(x, templates, block: int | None = None):
+    """|sum_m x[i+m] conj(t[m])|^2 for i = 0..len(x)-len(t), one row per
+    template (same as fftconvolve(x, conj(t[::-1]), "valid")), by batched
+    overlap-save FFTs that share the transform of x. numpy or CuPy."""
+    xp = array_module(x)
+    fft = fft_module(xp)
+    x = xp.asarray(x).astype(xp.complex64, copy=False)
+    L = max(len(t) for t in templates)
+    n_out = len(x) - L + 1
+    if n_out < 1:
+        raise ValueError("buffer shorter than template")
+    nb = block or max(next_pow2(4 * L), 1 << 12)
+    B = nb - L + 1
+    n_blk = -(-n_out // B)
+    T = xp.conj(fft.fft(xp.asarray(np.stack([np.pad(t, (0, L - len(t))) for t in templates])
+                                   .astype(np.complex64)), n=nb, axis=1))
+    out = xp.empty((len(templates), n_blk * B), dtype=xp.float32)
+    per_chunk = max(1, (1 << (23 if is_gpu(xp) else 20)) // nb)
+    for b0 in range(0, n_blk, per_chunk):
+        m = min(per_chunk, n_blk - b0)
+        F = fft.fft(frames(xp, x, b0 * B, B, m, nb, nb), axis=1)
+        for k in range(len(templates)):
+            c = fft.ifft(F * T[k][None, :], axis=1)[:, :B]
+            out[k, b0 * B:(b0 + m) * B] = (c.real ** 2 + c.imag ** 2).reshape(-1)
+    return out[:, :n_out]
+
+
+def find_pss(x, num: Numerology):
     """Fold PSS correlation power over 5 ms half-frames.
     Returns (n_id2, position in half-frame of the PSS FFT-window start, snr_db)."""
     L = num.samples_per_frame // 2
+    p_all = xcorr_power(x, [pss_template(num, n_id2) for n_id2 in range(3)])
+    n_half = p_all.shape[1] // L
+    if n_half == 0:
+        raise ValueError("need at least 5 ms of samples")
+    folded = to_numpy(p_all[:, : n_half * L].reshape(3, n_half, L).sum(axis=1))
     best = None
     for n_id2 in range(3):
-        tpl = pss_template(num, n_id2)
-        c = fftconvolve(x, np.conj(tpl[::-1]), mode="valid")
-        p = np.abs(c) ** 2
-        n_half = len(p) // L
-        if n_half == 0:
-            raise ValueError("need at least 5 ms of samples")
-        folded = p[: n_half * L].reshape(n_half, L).sum(axis=0)
-        i = int(np.argmax(folded))
-        snr = 10 * np.log10(folded[i] / np.median(folded))
+        f = folded[n_id2]
+        i = int(np.argmax(f))
+        snr = 10 * np.log10(f[i] / np.median(f))
         if best is None or snr > best[2]:
             best = (n_id2, i, snr)
     return best
 
 
-def estimate_cfo(x: np.ndarray, num: Numerology, start: int, max_sym: int = 280) -> float:
+def estimate_cfo(x, num: Numerology, start: int, max_sym: int = 280) -> float:
     """Fractional CFO from cyclic-prefix correlation (|cfo| < scs/2)."""
-    lens = num.cp_len(np.arange(max_sym)) + num.nfft
-    z = 0j
-    pos = start
-    for l in range(max_sym):
-        cp = int(num.cp_len(l))
-        if pos + cp + num.nfft > len(x):
-            break
-        a = x[pos + cp // 4: pos + cp]       # skip the ISI-affected CP head
-        b = x[pos + cp // 4 + num.nfft: pos + cp + num.nfft]
-        z += np.vdot(a, b)
-        pos += int(lens[l])
+    xp = array_module(x)
+    cps = num.cp_len(np.arange(max_sym)).astype(np.int64)
+    pos = start + num.symbol_starts(max_sym, 0)
+    keep = pos + cps + num.nfft <= len(x)
+    if not keep.any():
+        return 0.0
+    a0 = (pos + cps // 4)[keep]                 # skip the ISI-affected CP head
+    seg = (cps - cps // 4)[keep]
+    ends = np.cumsum(seg)
+    idx = np.arange(ends[-1]) + np.repeat(a0 - (ends - seg), seg)
+    idx = xp.asarray(idx)
+    z = complex(xp.vdot(x[idx], x[idx + num.nfft]))
     return float(np.angle(z) * num.scs_hz / (2 * np.pi))
 
 
@@ -91,9 +118,11 @@ def acquire(x: np.ndarray, num: Numerology, n_id: int | None = None) -> SyncResu
     b = p - int(num.cp_len(pss_sym)) - num.frame_symbol_start(pss_sym)
     b %= L
     cfo = estimate_cfo(x, num, b)
-    n = np.arange(len(x))
-    xc = x * np.exp(-2j * np.pi * cfo * n / num.fs).astype(np.complex64)
-    Y = demodulate(xc, num, 14, l0=0, start=b)
+    xp = array_module(x)
+    seg = int(num.symbol_starts(15, 0)[-1])            # 14 symbols from b
+    n = b + np.arange(seg)
+    xc = xp.asarray(x[b:b + seg]) * xp.asarray(np.exp(-2j * np.pi * cfo * n / num.fs).astype(np.complex64))
+    Y = to_numpy(demodulate(xc, num, 14, l0=0, start=0))  # PCI search is tiny: host
 
     if n_id is not None:
         cand = [n_id]

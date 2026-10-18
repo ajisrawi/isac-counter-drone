@@ -17,6 +17,8 @@ class Detection:
     snr_db: float
     pair_id: str = ""
     t: float = 0.0
+    md: dict | None = None        # micro-Doppler features (5G full-grid modes)
+    llr_drone: float = 0.0        # drone-vs-not log-likelihood from micro-Doppler
 
     def to_dict(self):
         return asdict(self)

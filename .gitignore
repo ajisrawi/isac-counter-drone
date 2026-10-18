@@ -19,3 +19,7 @@ tracks.jsonl
 *.ci16
 *.ci8
 *.sigmf-data
+
+# Video renders
+video/build/
+video/*.mp4

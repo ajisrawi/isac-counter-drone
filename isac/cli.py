@@ -11,8 +11,10 @@ import numpy as np
 
 def _cmd_demo(a):
     from . import demo
-    fn = demo.run_lte if a.mode == "lte" else demo.run_nr
-    fn(n_cpi=a.cpis, seed=a.seed, plot=a.plot, json_path=a.json)
+    if a.mode == "lte":
+        demo.run_lte(n_cpi=a.cpis, seed=a.seed, plot=a.plot, json_path=a.json)
+    else:
+        demo.run_nr(n_cpi=a.cpis, seed=a.seed, plot=a.plot, json_path=a.json, md_plot=a.md_plot)
 
 
 def _sensing_cfg(d: dict):
@@ -113,10 +115,12 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("demo", help="run a simulated multistatic scenario end to end")
-    d.add_argument("mode", choices=["lte", "nr"])
+    d.add_argument("mode", nargs="?", default="nr", choices=["nr", "lte"],
+                   help="nr = integrated 5G with micro-Doppler (default), lte = passive 4G")
     d.add_argument("--cpis", type=int, default=8)
     d.add_argument("--seed", type=int, default=0)
     d.add_argument("--plot", help="save range-Doppler maps to this PNG")
+    d.add_argument("--md-plot", help="5G only: save micro-Doppler spectrograms to this PNG")
     d.add_argument("--json", help="write per-CPI fixes/tracks/truth as JSON lines")
     d.set_defaults(fn=_cmd_demo)
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import lte, nr
+from .backend import array_module
 from .numerology import Numerology
 
 
@@ -52,11 +53,13 @@ class NrSsbReference:
 class KnownGridReference:
     """Wraps an already-known transmitted grid X (n_sc x n_sym)."""
 
-    def __init__(self, X: np.ndarray, rel_threshold: float = 0.05):
+    def __init__(self, X, rel_threshold: float = 0.05):
+        xp = array_module(X)                     # numpy or CuPy grid
         self.X = X
-        p = np.abs(X) ** 2
-        rms = np.sqrt(np.mean(p[p > 0])) if np.any(p > 0) else 1.0
-        self.valid = np.abs(X) > rel_threshold * rms
+        p = xp.abs(X) ** 2
+        n_pos = int((p > 0).sum())
+        rms = float(np.sqrt(float(p.sum()) / n_pos)) if n_pos else 1.0
+        self.valid = xp.abs(X) > rel_threshold * rms
 
     def grid(self, n_sym: int, l0: int = 0):
         return self.X[:, :n_sym], self.valid[:, :n_sym]

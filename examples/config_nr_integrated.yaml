@@ -1,0 +1,41 @@
+# Network-integrated 5G NR configuration for `python -m isac run`
+# The gNB's transmitted baseband (DU sample tap or O-RAN fronthaul export,
+# converted to time-domain IQ) and each sensing receiver are recorded on a
+# common GNSS/PTP time base at the carrier's native rate
+# (n78, 40 MHz, 30 kHz SCS -> 2048-point FFT -> 61.44 Msps).
+
+carrier:
+  rat: NR
+  n_rb: 106
+  mu: 1
+  fc_hz: 3.5e9
+
+format: cf32
+cpi_s: 0.04                # 40 ms: 25 Hz Doppler resolution, full rotor micro-Doppler band
+
+origin: {lat: 31.9539, lon: 35.9106, alt: 800}   # local ENU origin (example: Amman)
+
+sensing:
+  max_range_m: 3000
+  max_range_rate_mps: 60
+  micro_doppler: true      # drone-vs-bird from rotor sidebands (needs the full grid)
+  md_band_hz: [150, 3000]
+
+pairs:                     # positions in metres, ENU relative to origin
+  - {id: gnb-rx1, mode: tx-tap, tx: [0, 0, 30], rx: [1400, 100, 15],  file: rx1.cf32, tx_file: gnb_tx.cf32}
+  - {id: gnb-rx2, mode: tx-tap, tx: [0, 0, 30], rx: [-200, 1500, 20], file: rx2.cf32, tx_file: gnb_tx.cf32}
+  - {id: gnb-rx3, mode: tx-tap, tx: [0, 0, 30], rx: [-1200, -800, 15], file: rx3.cf32, tx_file: gnb_tx.cf32}
+
+locator:
+  area: [-2500, 2500, -2500, 2500]
+  z_prior: 100
+  sigma_z: 80
+  min_pairs: 3
+
+tracker:
+  confirm_hits: 3
+  max_misses: 3
+
+output:
+  jsonl: tracks.jsonl      # each track carries "class" (drone / bird / unknown) and "p_drone"
+  udp: 127.0.0.1:5005

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .backend import array_module, fft_module, to_numpy
 from .numerology import C, Numerology
 
 
@@ -39,6 +40,11 @@ class SensingConfig:
     max_detections: int = 32
     range_reference: str = "direct_path"  # or "absolute" (needs baseline_m)
     baseline_m: float = 0.0
+    # micro-Doppler (full-grid 5G/4G modes; see isac.microdoppler)
+    micro_doppler: bool = True          # keep slow-time range profiles for rotor analysis
+    md_body_hz: float = 60.0            # +- guard around the body Doppler line
+    md_band_hz: tuple = (150.0, 3000.0)  # rotor sideband band, relative to the body line
+    md_blade_db: float = -20.0          # weakest blade return still expected (gates "bird" verdicts)
 
 
 @dataclass
@@ -51,6 +57,8 @@ class RDMap:
     direct_power: float
     n_symbols: int
     wavelength: float = 0.0
+    slow: np.ndarray | None = None     # (n_range, n_sym) complex range profiles, clutter-removed
+    t_slow: np.ndarray | None = None   # (n_sym,) symbol times relative to the CPI start
 
 
 def _hann(n: int) -> np.ndarray:
@@ -59,11 +67,12 @@ def _hann(n: int) -> np.ndarray:
     return 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(n) + 0.5) / n)
 
 
-def _static_profile(Hbar, have, q, M, n_lo, n_hi):
-    buf = np.zeros(M, dtype=np.complex128)
-    buf[np.mod(q[have], M)] = Hbar[have]
-    prof = np.fft.ifft(buf)
-    taps = np.mod(np.arange(n_lo, n_hi + 1), M)
+def _static_profile(Hbar, bins, M, n_lo, n_hi, xp, fft):
+    """Delay profile of the CPI-mean channel (Hbar on subcarrier FFT bins)."""
+    buf = xp.zeros(M, dtype=xp.complex128)
+    buf[xp.mod(bins, M)] = Hbar
+    prof = fft.ifft(buf)
+    taps = xp.mod(xp.arange(n_lo, n_hi + 1), M)
     return prof, taps
 
 
@@ -72,70 +81,88 @@ def _parabolic(y_m, y_0, y_p) -> float:
     return 0.0 if den == 0 else 0.5 * (y_m - y_p) / den
 
 
-def range_doppler(Y: np.ndarray, X: np.ndarray, valid: np.ndarray, times: np.ndarray,
+def range_doppler(Y, X, valid, times: np.ndarray,
                   num: Numerology, cfg: SensingConfig, timing_offset_s: float = 0.0) -> RDMap:
     """Y, X, valid: (n_sc, n_sym); times: (n_sym,) seconds.
     timing_offset_s: how much later the Rx FFT window was placed than the Tx
-    one (only used for cfg.range_reference == "absolute")."""
-    use = valid.any(axis=0)
-    Y, X, valid, times = Y[:, use], X[:, use], valid[:, use], times[use]
+    one (only used for cfg.range_reference == "absolute").
+    Runs on the GPU when Y is a CuPy array (X / valid may be either); the
+    returned RDMap is always numpy."""
+    xp = array_module(Y)
+    fft = fft_module(xp)
+    Y, X, valid = xp.asarray(Y), xp.asarray(X), xp.asarray(valid)
+    times = to_numpy(times)
+    use = to_numpy(valid.any(axis=0))
+    if not use.all():
+        cols = xp.asarray(np.nonzero(use)[0])
+        Y, X, valid, times = Y[:, cols], X[:, cols], valid[:, cols], times[use]
     n_sc, n_s = Y.shape
     if n_s < 2:
         raise ValueError("need at least two symbols with known REs")
 
-    H = np.zeros(Y.shape, dtype=np.complex128)
-    H[valid] = Y[valid] / X[valid]
+    invalid = ~valid
+    if xp is np:
+        H0 = np.zeros(Y.shape, dtype=np.complex64)
+        np.divide(Y, X, out=H0, where=valid)
+    else:
+        H0 = (Y / xp.where(valid, X, 1)).astype(xp.complex64)
+        H0[invalid] = 0
     cnt = valid.sum(axis=1)
-    have = cnt > 0
+    inv_cnt = xp.where(cnt > 0, 1.0 / xp.maximum(cnt, 1), 0).astype(xp.float32)
     q = num.sc_freq_index
     scs = num.scs_hz
     cp = int(num.cp_len(1))
 
     # --- static channel model + common phase error ------------------------
+    # H = H0 * ph[None, :]: per-symbol phase that aligns every symbol with the
+    # truncated-delay-profile model of the CPI-mean channel.
     M_s = num.nfft
     n_lo, n_hi = -cp // 2, cp
+    ph = xp.ones(n_s, dtype=xp.complex64)
     if cfg.cpe_correction:
+        bins_s = xp.asarray(np.mod(q, M_s))
         for _ in range(3):
-            Hbar = np.where(have, H.sum(axis=1) / np.maximum(cnt, 1), 0)
-            prof, taps = _static_profile(Hbar, have, q, M_s, n_lo, n_hi)
-            # model = truncated delay profile evaluated on all subcarriers
-            n = np.arange(n_lo, n_hi + 1)
-            Hm = np.exp(-2j * np.pi * np.outer(q, n) / M_s) @ prof[taps]
-            z = np.sum(H * np.conj(Hm)[:, None] * valid, axis=0)
-            H *= np.exp(-1j * np.angle(z))[None, :]
-            H[~valid] = 0
+            Hbar = (H0 @ ph) * inv_cnt
+            prof, taps = _static_profile(Hbar, bins_s, M_s, n_lo, n_hi, xp, fft)
+            trunc = xp.zeros(M_s, dtype=xp.complex128)
+            trunc[taps] = prof[taps]
+            Hm = fft.fft(trunc)[bins_s]          # model on every subcarrier
+            z = xp.conj(Hm).astype(xp.complex64) @ H0
+            ph = xp.exp(-1j * xp.angle(z)).astype(xp.complex64)
 
-    Hbar = np.where(have, H.sum(axis=1) / np.maximum(cnt, 1), 0)
+    Hbar = (H0 @ ph) * inv_cnt
 
     # --- direct path delay (sub-sample) ------------------------------------
     zp = 8
     Mz = num.nfft * zp
-    prof, taps = _static_profile(Hbar, have, q, Mz, n_lo * zp, n_hi * zp)
-    mag = np.abs(prof[taps])
-    i = int(np.argmax(mag))
-    frac = _parabolic(*mag[[i - 1, i, (i + 1) % len(mag)]]) if 0 < i < len(mag) - 1 else 0.0
+    prof, taps = _static_profile(Hbar, xp.asarray(q), Mz, n_lo * zp, n_hi * zp, xp, fft)
+    mag_d = xp.abs(prof[taps])
+    i = int(xp.argmax(mag_d))
+    mag = to_numpy(mag_d[max(i - 1, 0):i + 2])
+    j = i - max(i - 1, 0)
+    frac = _parabolic(*mag[[j - 1, j, j + 1]]) if 0 < i < len(mag_d) - 1 else 0.0
     tau_d = (n_lo * zp + i + frac) / (Mz * scs)
-    direct_power = float(mag[i] ** 2)
+    direct_power = float(mag[j] ** 2)
 
     # --- clutter removal ----------------------------------------------------
+    G = H0 * ph[None, :]
     if cfg.clutter_removal:
-        H = H - Hbar[:, None]
-        H[~valid] = 0
+        G -= Hbar[:, None]
+        G[invalid] = 0
 
     # --- fast time ------------------------------------------------------------
     if cfg.window:
-        H = H * _hann(n_sc)[:, None]
+        G *= xp.asarray(_hann(n_sc), dtype=xp.float32)[:, None]
     M = num.nfft * cfg.range_oversample
     dr = C / (M * scs)
     ref_tau = tau_d if cfg.range_reference == "direct_path" else cfg.baseline_m / C - timing_offset_s
     n0 = int(np.floor(ref_tau * M * scs)) - int(np.ceil(cfg.neg_range_m / dr))
     n_r = int(np.ceil((cfg.max_range_m + cfg.neg_range_m) / dr)) + 1
     n_r = min(n_r, M)
-    buf = np.zeros((M, n_s), dtype=np.complex64)
-    buf[np.mod(q, M), :] = H
-    prof_all = np.fft.ifft(buf, axis=0)
-    rows = np.mod(n0 + np.arange(n_r), M)
-    r = prof_all[rows, :]
+    buf = xp.zeros((M, n_s), dtype=xp.complex64)
+    buf[xp.asarray(np.mod(q, M)), :] = G
+    rows = xp.asarray(np.mod(n0 + np.arange(n_r), M))
+    r = fft.ifft(buf, axis=0)[rows, :]               # (n_r, n_s)
     excess = (n0 + np.arange(n_r)) * dr - C * ref_tau
 
     # --- slow time (non-uniform DFT) ---------------------------------------
@@ -146,11 +173,14 @@ def range_doppler(Y: np.ndarray, X: np.ndarray, valid: np.ndarray, times: np.nda
     n_d = int(np.ceil(2 * f_max * T * cfg.doppler_oversample)) | 1
     f = np.linspace(-f_max, f_max, n_d)
     wt = _hann_cont(t / T) if cfg.window else np.ones(n_s)
-    E = wt[None, :] * np.exp(-2j * np.pi * f[:, None] * t[None, :])
-    rd = r @ E.T.astype(np.complex64)
-    return RDMap(power=np.abs(rd) ** 2, excess_range_m=excess, doppler_hz=f,
+    td, fd = xp.asarray(t), xp.asarray(f)
+    E = (xp.asarray(wt)[None, :] * xp.exp(-2j * np.pi * fd[:, None] * td[None, :])).astype(xp.complex64)
+    rd = r @ E.T                                      # (n_r, n_d)
+    slow = to_numpy(r).astype(np.complex64) if cfg.micro_doppler else None
+    return RDMap(power=to_numpy(xp.abs(rd) ** 2), excess_range_m=excess, doppler_hz=f,
                  range_rate_mps=-lam * f, tau_direct_s=tau_d,
-                 direct_power=direct_power, n_symbols=n_s, wavelength=lam)
+                 direct_power=direct_power, n_symbols=n_s, wavelength=lam,
+                 slow=slow, t_slow=t if cfg.micro_doppler else None)
 
 
 def _hann_cont(x: np.ndarray) -> np.ndarray:
